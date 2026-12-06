@@ -42,7 +42,7 @@ import requests
 from requests.adapters import HTTPAdapter
 from urllib3.util.retry import Retry
 
-__version__ = "1.6.0"     # bump on each release; logged at startup
+__version__ = "1.6.1"     # bump on each release; logged at startup
 
 FLUSH_SECONDS = 2         # upload cadence: smaller/more-frequent batches so the
                           # dashboard's live SSE stream trickles instead of chunking
@@ -680,7 +680,7 @@ def mt_enable_keepalive(iface) -> None:
         dbg(f"could not set TCP keepalive (harmless): {exc}")
 
 
-MT_HEARTBEAT_S = 60       # keepalive to the radio (library default is 300 s)
+MT_HEARTBEAT_S = 60       # keepalive to the radio (the library's own is every 300 s)
 
 # Meshtastic modem preset -> the name an UNNAMED primary channel shows in the
 # app (an empty primary on LONG_FAST is "LongFast"). Lets ALLOWED_CHANNELS match
@@ -769,10 +769,10 @@ def run_meshtastic() -> None:
                     warn(f"no packets for {int(idle)}s though the link looks up;"
                          f" reconnecting (feed stall {stalls})")
                     break
-                # keepalive: the meshtastic library only sends a heartbeat every
-                # 300 s, which races the radio's idle-connection timeout; over a
-                # BLE bridge that dropped the link every 5-10 min. Every 60 s keeps
-                # it busy. Cheap and harmless on TCP/serial too.
+                # keepalive: the meshtastic library only heartbeats every 300 s;
+                # every 60 s keeps the radio link (TCP proxy / BLE bridge) clearly
+                # alive. Cheap and harmless on any link. (The Compound's BLE drops
+                # turned out to be its host-side watchdog, fixed there, not this.)
                 if now_t - last_hb >= MT_HEARTBEAT_S:
                     try:
                         iface.sendHeartbeat()
@@ -1055,7 +1055,12 @@ async def mc_main() -> None:
                 maxch = int(dq.get("max_channels") or 8)
                 # hardware model + firmware for the ingestor card ("Heltec V3", "v1.11.0")
                 model = str(dq.get("model") or "").strip() or None
+                # firmware: the version string ("v1.11.0"); some builds (and proxies
+                # such as MeshMonitor's virtual node) leave it blank, so fall back
+                # to the firmware build date ("build 13 Nov 2025")
                 fw = str(dq.get("ver") or "").strip() or None
+                if not fw and str(dq.get("fw_build") or "").strip():
+                    fw = f"build {str(dq['fw_build']).strip()}"
                 if self_num is not None and (model or fw):
                     put({"type": "nodeinfo", "num": self_num, "ts": int(time.time()),
                          "hw_model": model, "firmware": fw})
