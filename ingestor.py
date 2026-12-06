@@ -42,7 +42,7 @@ import requests
 from requests.adapters import HTTPAdapter
 from urllib3.util.retry import Retry
 
-__version__ = "1.5.4"     # bump on each release; logged at startup
+__version__ = "1.6.0"     # bump on each release; logged at startup
 
 FLUSH_SECONDS = 2         # upload cadence: smaller/more-frequent batches so the
                           # dashboard's live SSE stream trickles instead of chunking
@@ -937,6 +937,48 @@ async def mc_main() -> None:
             dbg(f"meshcore contact seed failed: {exc}")
             return 0
 
+    air_prev: dict = {}   # last (time, tx_air_secs, rx_air_secs) for airtime %
+
+    async def mc_radio_stats(mc) -> bool:
+        """This radio's own health from the firmware's stats frames (firmware 1.10+):
+        noise floor, airtime, uptime, battery. Airtime % is computed from the change
+        in cumulative tx/rx airtime since the last poll: tx = our own airtime (like
+        Meshtastic's air_util), rx = time the channel was busy with packets we heard
+        (like ch_util). Returns False when the firmware doesn't support stats."""
+        if self_num is None:
+            return False
+        try:
+            core = await mc.commands.get_stats_core()
+            radio = await mc.commands.get_stats_radio()
+        except Exception as exc:
+            dbg_once("mc_stats", f"meshcore radio stats unavailable: {exc}")
+            return False
+        c = getattr(core, "payload", None)
+        r = getattr(radio, "payload", None)
+        if not isinstance(c, dict) or not isinstance(r, dict) or "uptime_secs" not in c:
+            dbg_once("mc_stats", "meshcore radio stats unsupported by this firmware")
+            return False
+        now_t = time.time()
+        tel = {"type": "telemetry", "num": self_num, "ts": int(now_t)}
+        mv = c.get("battery_mv")
+        if mv:
+            tel["voltage"] = round(mv / 1000, 2)
+        if r.get("noise_floor") is not None:
+            tel["noise_floor"] = r["noise_floor"]
+        tx, rx = r.get("tx_air_secs"), r.get("rx_air_secs")
+        prev = air_prev.get("v")
+        if prev and tx is not None and rx is not None and tx >= prev[1] and rx >= prev[2]:
+            dt = now_t - prev[0]
+            if dt > 30:
+                tel["air_util"] = round(100 * (tx - prev[1]) / dt, 2)
+                tel["ch_util"] = round(100 * (rx - prev[2]) / dt, 2)
+        if tx is not None and rx is not None:
+            air_prev["v"] = (now_t, tx, rx)
+        put(tel)
+        put({"type": "nodeinfo", "num": self_num, "ts": int(now_t),
+             "uptime_seconds": c.get("uptime_secs")})
+        return True
+
     def sender_from_channel_text(text: str) -> tuple[int, str, str]:
         """MeshCore channel messages carry 'SenderName: text'. Returns
         (num, sender_identity_for_fingerprint, clean_text)."""
@@ -1009,7 +1051,14 @@ async def mc_main() -> None:
             # every channel first. All best-effort so older libs degrade cleanly.
             try:
                 res = await mc.commands.send_device_query()
-                maxch = int((getattr(res, "payload", {}) or {}).get("max_channels") or 8)
+                dq = getattr(res, "payload", {}) or {}
+                maxch = int(dq.get("max_channels") or 8)
+                # hardware model + firmware for the ingestor card ("Heltec V3", "v1.11.0")
+                model = str(dq.get("model") or "").strip() or None
+                fw = str(dq.get("ver") or "").strip() or None
+                if self_num is not None and (model or fw):
+                    put({"type": "nodeinfo", "num": self_num, "ts": int(time.time()),
+                         "hw_model": model, "firmware": fw})
                 names = []
                 for idx in range(max(1, min(maxch, 32))):
                     try:
@@ -1055,16 +1104,42 @@ async def mc_main() -> None:
                     put({"type": "reception", "num": num, "ts": ts,
                          "portnum": "ADVERTISEMENT"})
 
+            def packet_record(p):
+                """One record per frame the radio hears, WITHOUT any content: type,
+                flood/direct, the repeaters it passed (path + hash size), signal, the
+                packet's hash (so copies heard by several ingestors merge) and, for
+                group messages, the 1-byte channel hash. This is ~90% of what a
+                MeshCore radio hears; before v1.6.0 only adverts and decoded channel
+                messages were kept."""
+                try:
+                    ptype = p.get("payload_typename")
+                    if not ptype or ptype == "UNK" or p.get("pkt_hash") in (None, 0):
+                        return
+                    path = p.get("path")
+                    path = path.lower() if isinstance(path, str) and path else None
+                    chan = p.get("chan_hash")
+                    if chan is None and ptype in ("GRP_TXT", "GRP_DATA"):
+                        raw = p.get("pkt_payload")
+                        if isinstance(raw, (bytes, bytearray)) and raw:
+                            chan = raw[:1].hex()
+                    put({"type": "mc_packet", "ts": int(time.time()),
+                         "pkt_hash": int(p.get("pkt_hash")), "ptype": ptype,
+                         "route": p.get("route_typename"), "path": path,
+                         "hash_size": p.get("path_hash_size"), "hops": p.get("path_len"),
+                         "snr": p.get("snr"), "rssi": p.get("rssi"),
+                         "chan_hash": chan if isinstance(chan, str) else None})
+                except Exception as exc:
+                    dbg_once("mc_packet", f"meshcore packet record skipped: {exc}")
+
             def on_rx_log(event):
                 # raw received frames with RF metrics; advert frames carry adv_key
                 p = event.payload or {}
                 key = p.get("adv_key")
+                if not (key and mc_num(key) == self_num):   # our own advert echo isn't traffic
+                    packet_record(p)
                 if not key:
                     # not an advert; log it so we can see if channel messages
                     # arrive here (e.g. encrypted frames we couldn't decrypt)
-                    if DEBUG:
-                        dbg(f"meshcore rx-log non-advert: type={p.get('payload_typename')}"
-                            f" snr={p.get('snr')} path_len={p.get('path_len')} keys={sorted(p.keys())}")
                     return
                 num = mc_num(key)
                 if num is None:
@@ -1196,7 +1271,9 @@ async def mc_main() -> None:
                 if MC_RX_IDLE_S and now_t - last_rx > MC_RX_IDLE_S:
                     flush_and_exit(f"meshcore: no frames for {int(now_t - last_rx)}s"
                                    f" (feed stalled); restarting container")
-                if tick % 10 == 0:
+                if tick % 5 == 0 and await mc_radio_stats(mc):
+                    pass                     # stats covered battery + uptime + airtime
+                elif tick % 10 == 0:
                     try:
                         res = await mc.commands.get_bat()
                         # MeshCore reports battery in MILLIVOLTS (4100 = 4.1 V),
