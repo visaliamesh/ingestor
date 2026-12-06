@@ -30,6 +30,7 @@ import argparse
 import asyncio
 import collections
 import hashlib
+import math
 import os
 import queue
 import re
@@ -41,7 +42,7 @@ import requests
 from requests.adapters import HTTPAdapter
 from urllib3.util.retry import Retry
 
-__version__ = "1.5.3"     # bump on each release; logged at startup
+__version__ = "1.5.4"     # bump on each release; logged at startup
 
 FLUSH_SECONDS = 2         # upload cadence: smaller/more-frequent batches so the
                           # dashboard's live SSE stream trickles instead of chunking
@@ -78,7 +79,7 @@ _mt_conn_lost = False    # set by the meshtastic 'connection.lost' pubsub event
 DEBUG = os.environ.get("DEBUG") == "1"
 
 # running totals for the periodic [status] line and for debugging
-STATS = {"sent": 0, "accepted": 0, "failed": 0, "dropped": 0}
+STATS = {"sent": 0, "accepted": 0, "failed": 0, "dropped": 0, "mqtt_skipped": 0}
 
 # health the ingestor periodically reports to the dashboard so the admin panel
 # can show it remotely (the operator's Docker logs aren't reachable from there)
@@ -326,13 +327,20 @@ def flush_loop() -> None:
             log(f"[status] node={self_num} queued={events.qsize()} pending={len(pending)}"
                 f" sent={STATS['sent']} accepted={STATS['accepted']}"
                 f" failed={STATS['failed']} dropped={STATS['dropped']}"
-                f" consec_fail={consec_fail} session_age={int(time.time() - session_started)}s")
+                + (f" mqtt_skipped={STATS['mqtt_skipped']}" if STATS["mqtt_skipped"] else "")
+                + f" consec_fail={consec_fail} session_age={int(time.time() - session_started)}s")
             last_status = time.time()
 
 
 def real_position(lat, lon) -> bool:
-    """(0,0) is the Meshtastic no-GPS-fix sentinel; single-axis zeros are real."""
+    """A real place on Earth: latitude -90..90, longitude -180..180, finite, and not
+    (0,0), the Meshtastic no-GPS-fix sentinel (single-axis zeros are real). Some
+    MeshCore adverts carry corrupt coordinates (latitude -990, 580 ...)."""
     if not isinstance(lat, (int, float)) or not isinstance(lon, (int, float)):
+        return False
+    if not (math.isfinite(lat) and math.isfinite(lon)):
+        return False
+    if not (-90 <= lat <= 90 and -180 <= lon <= 180):
         return False
     return not (abs(lat) < 1e-9 and abs(lon) < 1e-9)
 
@@ -383,9 +391,17 @@ def mt_hops(packet: dict):
     return hops, hs, hl
 
 
+MT_BROADCAST = 0xFFFFFFFF
+
+
 def mt_handle_packet(packet: dict) -> None:
     num = packet.get("from")
     if num is None:
+        return
+    # The map is RF-only. A radio with MQTT downlink on re-injects internet traffic
+    # that was never on the air here (it arrives flagged viaMqtt): skip it whole.
+    if packet.get("viaMqtt") or packet.get("via_mqtt"):
+        STATS["mqtt_skipped"] += 1
         return
     # ALLOWED/HIDDEN_CHANNELS: discard the WHOLE packet when
     # it arrived on a channel we're not accepting (by real name; falls open if
@@ -418,6 +434,12 @@ def mt_handle_packet(packet: dict) -> None:
              "hop_start": hop_start, "portnum": str(portnum)})
 
     if portnum == "TEXT_MESSAGE_APP":
+        # Direct messages are private: a text addressed to ONE node (a legacy
+        # channel-key DM every radio on the channel can read, or a DM to this bot)
+        # is never published. The reception above still counts the sender as heard.
+        to = packet.get("to")
+        if isinstance(to, int) and to not in (0, MT_BROADCAST):
+            return
         # prefer the real channel name so a non-primary radio (e.g. a MediumFast
         # primary) isn't relabeled by the server's index->name map; fall back to
         # the index when the name is unknown (server maps it via DASH_CHANNEL_NAMES)
@@ -658,6 +680,8 @@ def mt_enable_keepalive(iface) -> None:
         dbg(f"could not set TCP keepalive (harmless): {exc}")
 
 
+MT_HEARTBEAT_S = 60       # keepalive to the radio (library default is 300 s)
+
 # Meshtastic modem preset -> the name an UNNAMED primary channel shows in the
 # app (an empty primary on LONG_FAST is "LongFast"). Lets ALLOWED_CHANNELS match
 # by name even though the packet only carries the channel index.
@@ -721,6 +745,7 @@ def run_meshtastic() -> None:
             mt_self_report(iface)          # report our own health right away
             last_self = now0
             last_seed = now0
+            last_hb = now0
             while True:
                 now_t = time.time()
                 last_good = now_t          # inner loop only runs while connected
@@ -744,6 +769,16 @@ def run_meshtastic() -> None:
                     warn(f"no packets for {int(idle)}s though the link looks up;"
                          f" reconnecting (feed stall {stalls})")
                     break
+                # keepalive: the meshtastic library only sends a heartbeat every
+                # 300 s, which races the radio's idle-connection timeout; over a
+                # BLE bridge that dropped the link every 5-10 min. Every 60 s keeps
+                # it busy. Cheap and harmless on TCP/serial too.
+                if now_t - last_hb >= MT_HEARTBEAT_S:
+                    try:
+                        iface.sendHeartbeat()
+                    except Exception as exc:
+                        dbg(f"heartbeat failed: {exc}")
+                    last_hb = now_t
                 if now_t - last_self > 300:   # refresh listener health every 5 min
                     mt_self_report(iface)
                     last_self = now_t
@@ -927,6 +962,8 @@ async def mc_main() -> None:
                 mc = await MeshCore.create_ble(target)
             else:
                 mc = await MeshCore.create_serial(target or "/dev/ttyUSB0", 115200)
+            if mc is None:   # the library returns None (not an error) when it can't connect
+                raise ConnectionError(f"could not reach the MeshCore radio at {target or kind}")
 
             res = await mc.commands.send_appstart()
             info = getattr(res, "payload", {}) or {}
@@ -1083,14 +1120,16 @@ async def mc_main() -> None:
                     return
                 heard["chan_msg"] += 1
                 chan_idx = p.get("channel_idx", 0)
-                # label by real channel name ("Public"); fingerprint stays keyed
-                # on the index so it's stable regardless of naming
+                # label by real channel name ("Public")
                 chan = channel_names.get(chan_idx) or str(chan_idx)
                 if not channel_allowed(chan):   # ALLOWED/HIDDEN_CHANNELS
                     return
                 sender_ts = int(p.get("timestamp") or time.time())
+                # fingerprint on the channel NAME: each radio numbers its channels
+                # differently (#visalia can be slot 1 here and 3 elsewhere), so an
+                # index would give the same message a different id per ingestor
                 put({"type": "message", "num": num, "ts": int(time.time()),
-                     "msg_id": mc_msg_id(ident, sender_ts, f"c{chan_idx}", text),
+                     "msg_id": mc_msg_id(ident, sender_ts, f"c:{str(chan).lower()}", text),
                      "channel": chan, "text": clean, "snr": snr, "rssi": rssi,
                      "hops": hops, "path": path})
                 if num != self_num:   # keep our own message, but it's not a reception
@@ -1106,12 +1145,9 @@ async def mc_main() -> None:
                 if not text or num is None:
                     return
                 heard["dm_msg"] += 1
-                sender_ts = int(p.get("timestamp") or time.time())
                 snr, rssi, hops, path = mc_rf(p)
-                put({"type": "message", "num": num, "ts": int(time.time()),
-                     "msg_id": mc_msg_id(prefix, sender_ts, "dm", text),
-                     "channel": "dm", "to": self_num, "text": text,
-                     "snr": snr, "rssi": rssi, "hops": hops, "path": path})
+                # a direct message is private: never forward its text, only the
+                # fact that we heard the sender over the air
                 if num != self_num:
                     put({"type": "reception", "num": num, "ts": int(time.time()),
                          "snr": snr, "rssi": rssi, "hops": hops, "path": path,
@@ -1163,10 +1199,12 @@ async def mc_main() -> None:
                 if tick % 10 == 0:
                     try:
                         res = await mc.commands.get_bat()
-                        level = (getattr(res, "payload", {}) or {}).get("level")
-                        if level is not None and self_num is not None:
+                        # MeshCore reports battery in MILLIVOLTS (4100 = 4.1 V),
+                        # and 0 when the board has no battery sensor (USB power)
+                        mv = (getattr(res, "payload", {}) or {}).get("level")
+                        if mv and self_num is not None:
                             put({"type": "telemetry", "num": self_num,
-                                 "ts": int(time.time()), "battery": level})
+                                 "ts": int(time.time()), "voltage": round(mv / 1000, 2)})
                     except Exception as exc:
                         dbg(f"battery poll failed: {exc}")
                 # re-seed the contact roster every ~15 min so repeaters the radio
