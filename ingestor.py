@@ -42,7 +42,7 @@ import requests
 from requests.adapters import HTTPAdapter
 from urllib3.util.retry import Retry
 
-__version__ = "1.7.0"     # bump on each release; logged at startup
+__version__ = "1.7.1"     # bump on each release; logged at startup
 
 FLUSH_SECONDS = 2         # upload cadence: smaller/more-frequent batches so the
                           # dashboard's live SSE stream trickles instead of chunking
@@ -246,6 +246,9 @@ def flush_loop() -> None:
     last_status = time.time()
     last_status_sent = 0.0            # when we last reported health to the dashboard
     holding = False
+    hold_since = 0.0
+    carry: list[dict] = []            # second half of a rejected batch, sent next
+    splitting = False                 # narrowing a rejected batch: don't top it up
     consec_fail = 0
     fail_since = 0.0
 
@@ -258,16 +261,26 @@ def flush_loop() -> None:
         # of itself. The radio reports the id within a second of connecting, so
         # this only ever holds the first flush or two. Events wait safely in the
         # queue (bounded by MAX_QUEUE) until then.
+        # ...but never forever: if the radio still hasn't reported its id after 10
+        # min (a failed app-start), send anyway so the queue can't silently fill up
+        # (the dashboard then credits the batch to this listener's API key)
         if self_num is None:
             if not holding and not events.empty():
                 log("[info] waiting for this node's id before sending; events queued")
-                holding = True
-            continue
-        if holding:
+                holding, hold_since = True, time.time()
+            if not holding or time.time() - hold_since < 600:
+                continue
+            if holding != "gave_up":
+                warn("node id still unknown after 10 min; sending without it"
+                     " (set INGESTOR_NODE_ID to pin it)")
+                holding = "gave_up"
+        elif holding:
             log(f"[ok] node id known ({self_num}); sending")
             holding = False
 
-        while len(pending) < MAX_BATCH:
+        while carry and not splitting and len(pending) < MAX_BATCH:
+            pending.append(carry.pop(0))
+        while not splitting and len(pending) < MAX_BATCH:
             try:
                 pending.append(events.get_nowait())
             except queue.Empty:
@@ -304,6 +317,7 @@ def flush_loop() -> None:
                 else:
                     dbg(f"status heartbeat sent in {dur:.1f}s")
                 pending = []
+                splitting = False
             except Exception as exc:
                 consec_fail += 1
                 STATS["failed"] += 1
@@ -315,6 +329,27 @@ def flush_loop() -> None:
                 resp = getattr(exc, "response", None)
                 if DEBUG and resp is not None:
                     dbg(f"response {resp.status_code}: {resp.text[:300]}")
+                # The dashboard REJECTED this batch's content (not an outage or an
+                # auth problem). Retrying the same batch forever would wedge the
+                # pipeline, so split it: send the halves separately until the one
+                # bad event is alone, then drop just that event.
+                code = getattr(resp, "status_code", None)
+                if code in (400, 413, 422) and pending:
+                    if len(pending) > 1:
+                        half = len(pending) // 2
+                        carry = pending[half:] + carry
+                        pending = pending[:half]
+                        splitting = True
+                        warn(f"dashboard rejected the batch ({code}); retrying it in halves")
+                    else:
+                        bad = pending[0]
+                        STATS["dropped"] += 1
+                        warn(f"dashboard rejected one event ({code}), dropping it:"
+                             f" type={bad.get('type')} num={bad.get('num')}")
+                        pending = []
+                        splitting = False
+                    consec_fail = 0
+                    continue
                 # a wedged connection pool is the classic "had to restart the
                 # container" case — throw the session away and rebuild so we
                 # self-heal instead of failing forever on a dead connection
@@ -1059,6 +1094,7 @@ async def mc_main() -> None:
         return mc_pseudo_num("unknown"), "", text
 
     last_good = time.time()   # last time the radio was healthily connected
+    mc = None
     while True:
         try:
             if kind == "tcp":
@@ -1066,16 +1102,28 @@ async def mc_main() -> None:
                 mc = await MeshCore.create_tcp(host, int(port) if port else 5000,
                                                auto_reconnect=True)
             elif kind == "ble":
-                mc = await MeshCore.create_ble(target)
+                try:      # library-level reconnect for BLE/serial too (TCP already had it)
+                    mc = await MeshCore.create_ble(target, auto_reconnect=True)
+                except TypeError:
+                    mc = await MeshCore.create_ble(target)
             else:
-                mc = await MeshCore.create_serial(target or "/dev/ttyUSB0", 115200)
+                try:
+                    mc = await MeshCore.create_serial(target or "/dev/ttyUSB0", 115200,
+                                                      auto_reconnect=True)
+                except TypeError:
+                    mc = await MeshCore.create_serial(target or "/dev/ttyUSB0", 115200)
             if mc is None:   # the library returns None (not an error) when it can't connect
                 raise ConnectionError(f"could not reach the MeshCore radio at {target or kind}")
 
             res = await mc.commands.send_appstart()
             info = getattr(res, "payload", {}) or {}
             self_key = info.get("public_key", "")
-            self_num = mc_num(self_key)
+            got = mc_num(self_key)
+            if got is not None:
+                self_num = got
+            else:   # keep a pinned INGESTOR_NODE_ID instead of wiping it
+                warn("meshcore app-start gave no public key; keeping node id"
+                     f" {self_num if self_num is not None else '(unknown)'}")
             log(f"[ok] meshcore connected, this node: {self_num}")
             last_good = time.time()
             last_rx = time.time()          # fresh link: start the (wide) silence clock
@@ -1335,8 +1383,17 @@ async def mc_main() -> None:
             # heartbeat + periodic self battery. Tick every 60 s so a quiet radio
             # shows up quickly; poll battery only every 10th tick (~10 min).
             tick = 0
+            down_ticks = 0
             while True:
                 now_t = time.time()
+                # the library reports a dropped link here; give its own reconnect
+                # two ticks, then rebuild the connection from scratch ourselves
+                if not getattr(mc, "is_connected", True):
+                    down_ticks += 1
+                    if down_ticks >= 2:
+                        raise ConnectionError("meshcore link dropped and did not come back")
+                else:
+                    down_ticks = 0
                 last_good = now_t          # inner loop only runs while connected
                 # feed watchdog: any frame heard this window — including our own
                 # advert reflected back (self_adv) — proves the link is alive. If the
@@ -1384,6 +1441,12 @@ async def mc_main() -> None:
             if RADIO_DOWN_EXIT_S and down_s >= RADIO_DOWN_EXIT_S:
                 flush_and_exit(f"meshcore radio unreachable for {down_s}s (>{RADIO_DOWN_EXIT_S}s): {exc}")
             warn(f"meshcore radio connection lost ({exc}); radio down {down_s}s, reconnecting in 15 s")
+            try:          # close the old link so a reconnect doesn't leave it half-open
+                if mc is not None:
+                    await asyncio.wait_for(mc.disconnect(), timeout=10)
+            except Exception:
+                pass
+            mc = None
             await asyncio.sleep(15)
 
 
