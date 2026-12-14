@@ -42,7 +42,7 @@ import requests
 from requests.adapters import HTTPAdapter
 from urllib3.util.retry import Retry
 
-__version__ = "1.7.1"     # bump on each release; logged at startup
+__version__ = "1.7.2"     # bump on each release; logged at startup
 
 FLUSH_SECONDS = 2         # upload cadence: smaller/more-frequent batches so the
                           # dashboard's live SSE stream trickles instead of chunking
@@ -177,7 +177,21 @@ def channel_allowed(name) -> bool:
     return True
 
 
+def _finite(v):
+    """NaN / infinity -> None, recursively. requests refuses to serialize them
+    (allow_nan=False), and one such sensor reading in a batch used to make every
+    retry fail the same way, wedging the upload queue for good."""
+    if isinstance(v, float):
+        return v if math.isfinite(v) else None
+    if isinstance(v, dict):
+        return {k: _finite(x) for k, x in v.items()}
+    if isinstance(v, (list, tuple)):
+        return [_finite(x) for x in v]
+    return v
+
+
 def put(ev: dict) -> None:
+    ev = _finite(ev)
     ev.setdefault("network", cfg.protocol)
     # MIN_SNR: drop packets weaker than the floor. Events with
     # no SNR (roster nodeinfo, self telemetry) carry None and always pass.
@@ -334,6 +348,10 @@ def flush_loop() -> None:
                 # pipeline, so split it: send the halves separately until the one
                 # bad event is alone, then drop just that event.
                 code = getattr(resp, "status_code", None)
+                # content the HTTP library itself refuses to encode is a rejected
+                # batch too (narrow it down the same way)
+                if code is None and type(exc).__name__ == "InvalidJSONError":
+                    code = 422
                 if code in (400, 413, 422) and pending:
                     if len(pending) > 1:
                         half = len(pending) // 2
