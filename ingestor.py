@@ -42,13 +42,15 @@ import requests
 from requests.adapters import HTTPAdapter
 from urllib3.util.retry import Retry
 
-__version__ = "1.6.1"     # bump on each release; logged at startup
+__version__ = "1.7.0"     # bump on each release; logged at startup
 
 FLUSH_SECONDS = 2         # upload cadence: smaller/more-frequent batches so the
                           # dashboard's live SSE stream trickles instead of chunking
                           # every 5 s (still batches bursts up to MAX_BATCH per POST)
 MAX_BATCH = 100
-MAX_QUEUE = 5000
+# ~10x deeper (a few MB of RAM): a 2 h server outage on 12-12 overflowed 5000 and
+# lost ~35k events on the busy MeshCore ingestors
+MAX_QUEUE = int(os.environ.get("MAX_QUEUE", "50000") or "50000")
 STATUS_SECONDS = 300      # print a health line at least this often, even when idle
 SEND_TIMEOUT = 30         # per-POST timeout (s); the dashboard can be slow under load
 MAX_BACKOFF = 60          # cap the exponential retry backoff at this many seconds
@@ -69,7 +71,10 @@ RX_IDLE_S = int(os.environ.get("RX_IDLE_RESTART_MIN", "10") or "10") * 60
 # MeshCore traffic is far sparser (a quiet mesh can be minutes between frames) AND
 # its library already auto-reconnects the transport, so its feed watchdog is a pure
 # last-resort with a much wider window — only genuinely-dead silence trips it.
-MC_RX_IDLE_S = RX_IDLE_S * 12 if RX_IDLE_S else 0
+# 1.7.0: every RX-log frame now counts as liveness (not just adverts/messages), and
+# a busy MeshCore mesh hears a frame every few seconds, so 30 min of total silence
+# is a dead feed, not a quiet one (was 120 min, which let a hung radio sit deaf).
+MC_RX_IDLE_S = (int(os.environ.get("MC_RX_IDLE_MIN", "30") or "30") * 60) if RX_IDLE_S else 0
 
 events: "queue.Queue[dict]" = queue.Queue(maxsize=MAX_QUEUE)
 cfg = None
@@ -394,6 +399,20 @@ def mt_hops(packet: dict):
 MT_BROADCAST = 0xFFFFFFFF
 
 
+def _flat(d: dict, keys: tuple | None = None, exclude: tuple = (), prefix: str = "") -> dict | None:
+    """Scalar fields of a decoded protobuf dict for the server's `extra` JSON
+    (numbers, strings, bools only; nested messages and bytes are skipped)."""
+    if not isinstance(d, dict):
+        return None
+    out = {}
+    for k, v in d.items():
+        if (keys is not None and k not in keys) or k in exclude:
+            continue
+        if isinstance(v, bool) or isinstance(v, (int, float)) or (isinstance(v, str) and len(v) <= 80):
+            out[prefix + k] = v
+    return out or None
+
+
 def mt_handle_packet(packet: dict) -> None:
     num = packet.get("from")
     if num is None:
@@ -415,6 +434,10 @@ def mt_handle_packet(packet: dict) -> None:
     portnum = decoded.get("portnum", "UNKNOWN")
     snr = packet.get("rxSnr")
     rssi = packet.get("rxRssi")
+    # protobuf omits zero-valued fields: an SNR of exactly 0 dB arrives as missing.
+    # A packet with an RSSI was received over RF, so a missing SNR there is 0.
+    if snr is None and rssi is not None:
+        snr = 0.0
     hops, hop_start, hop_limit = mt_hops(packet)
     base = {"num": num, "ts": ts, "snr": snr, "rssi": rssi, "hops": hops}
 
@@ -431,7 +454,12 @@ def mt_handle_packet(packet: dict) -> None:
                 f" hopLimit={packet.get('hopLimit')!r}"
                 f" keys={sorted(k for k in packet if k != 'decoded')}")
         put({**base, "type": "reception", "hop_limit": hop_limit,
-             "hop_start": hop_start, "portnum": str(portnum)})
+             "hop_start": hop_start, "portnum": str(portnum),
+             # packet identity (exact cross-listener matching) + the last relay
+             # (firmware 2.6+: low byte of the relaying node's id) + radio rx time
+             "pkt_id": packet.get("id"), "relay_node": packet.get("relayNode"),
+             "next_hop": packet.get("nextHop"), "rx_time": packet.get("rxTime"),
+             "channel_idx": chan_idx})
 
     if portnum == "TEXT_MESSAGE_APP":
         # Direct messages are private: a text addressed to ONE node (a legacy
@@ -455,7 +483,12 @@ def mt_handle_packet(packet: dict) -> None:
         if real_position(lat, lon):
             put({**base, "type": "position", "lat": lat, "lon": lon,
                  "ts": int(pos_time) if pos_time and pos_time > 0 else ts,
-                 "alt": pos.get("altitude")})
+                 "alt": pos.get("altitude"),
+                 "precision_bits": pos.get("precisionBits"),
+                 "location_source": pos.get("locationSource"),
+                 "extra": _flat(pos, ("satsInView", "groundSpeed", "groundTrack", "PDOP",
+                                      "HDOP", "VDOP", "fixQuality", "fixType", "seqNumber",
+                                      "altitudeHae", "gpsAccuracy"))})
 
     elif portnum == "NODEINFO_APP":
         user = decoded.get("user", {})
@@ -472,12 +505,24 @@ def mt_handle_packet(packet: dict) -> None:
             put({**base, "type": "telemetry",
                  "battery": dev.get("batteryLevel"), "voltage": dev.get("voltage"),
                  "ch_util": dev.get("channelUtilization"),
-                 "air_util": dev.get("airUtilTx")})
+                 "air_util": dev.get("airUtilTx"),
+                 "uptime_seconds": dev.get("uptimeSeconds")})
         if env:
             put({**base, "type": "telemetry",
                  "temp": env.get("temperature"),
                  "humidity": env.get("relativeHumidity"),
-                 "pressure": env.get("barometricPressure")})
+                 "pressure": env.get("barometricPressure"),
+                 # gas/IAQ, lux, wind, rain, soil, radiation, ... (flat, unprefixed)
+                 "extra": _flat(env, exclude=("temperature", "relativeHumidity",
+                                              "barometricPressure"))})
+        # power, air quality and the radio's own LocalStats (rx/tx/bad/dupe/relay
+        # counts, online nodes, noise floor). Health/host metrics are skipped:
+        # biometrics and host details aren't ours to publish.
+        for key, prefix in (("powerMetrics", "pw_"), ("airQualityMetrics", "aq_"),
+                            ("localStats", "ls_")):
+            grp = tel.get(key)
+            if grp:
+                put({**base, "type": "telemetry", "extra": _flat(grp, prefix=prefix)})
 
     elif portnum == "TRACEROUTE_APP":
         rd = decoded.get("traceroute", {})
@@ -607,6 +652,9 @@ def mt_seed_nodedb(interface, names_only: bool = False) -> None:
     for node in (interface.nodes or {}).values():
         num = node.get("num")
         if num is None:
+            continue
+        # RF-only map: a node the radio only knows from MQTT downlink was never heard here
+        if node.get("viaMqtt"):
             continue
         count += 1
         ts = node.get("lastHeard") or int(time.time())
@@ -899,7 +947,7 @@ async def mc_main() -> None:
     channel_names: dict[int, str] = {}
     # per-window activity, reset every heartbeat, so a quiet radio is obvious at
     # a glance instead of hiding behind a stream of self-echo adverts
-    heard = {"self_adv": 0, "chan_msg": 0, "dm_msg": 0, "peers": set()}
+    heard = {"self_adv": 0, "chan_msg": 0, "dm_msg": 0, "peers": set(), "frames": 0}
 
     def upsert_contact(key: str, c: dict) -> None:
         num = mc_num(key)
@@ -974,6 +1022,23 @@ async def mc_main() -> None:
                 tel["ch_util"] = round(100 * (rx - prev[2]) / dt, 2)
         if tx is not None and rx is not None:
             air_prev["v"] = (now_t, tx, rx)
+        # everything else the firmware reports, so nothing is thrown away: error
+        # and queue counters, last RSSI/SNR, cumulative airtime, packet counters
+        extra = {}
+        for k in ("errors", "queue_len"):
+            if isinstance(c.get(k), (int, float)):
+                extra["core_" + k] = c[k]
+        for k in ("last_rssi", "last_snr", "tx_air_secs", "rx_air_secs"):
+            if isinstance(r.get(k), (int, float)):
+                extra["radio_" + k] = r[k]
+        try:
+            pk = getattr(await mc.commands.get_stats_packets(), "payload", None)
+            if isinstance(pk, dict):
+                extra.update({"pkt_" + k: v for k, v in pk.items() if isinstance(v, (int, float))})
+        except Exception:
+            pass                          # older firmware/library: no packet counters
+        if extra:
+            tel["extra"] = extra
         put(tel)
         put({"type": "nodeinfo", "num": self_num, "ts": int(now_t),
              "uptime_seconds": c.get("uptime_secs")})
@@ -1030,7 +1095,10 @@ async def mc_main() -> None:
                      "long_name": mc_name,
                      "short_name": (mc_name or "")[:4] or None,
                      "role": MC_ROLES.get(info.get("adv_type", info.get("type")), "COMPANION"),
-                     "modem_preset": mc_preset})
+                     "modem_preset": mc_preset,
+                     # radio frequency in MHz (910.525 on the US default)
+                     "lora_freq": (round(float(info["radio_freq"]), 3)
+                                   if isinstance(info.get("radio_freq"), (int, float)) else None)})
             if real_position(info.get("adv_lat"), info.get("adv_lon")):
                 put({"type": "position", "num": self_num, "ts": int(time.time()),
                      "lat": info["adv_lat"], "lon": info["adv_lon"]})
@@ -1140,6 +1208,7 @@ async def mc_main() -> None:
                 # raw received frames with RF metrics; advert frames carry adv_key
                 p = event.payload or {}
                 key = p.get("adv_key")
+                heard["frames"] += 1          # any frame at all proves the radio hears
                 if not (key and mc_num(key) == self_num):   # our own advert echo isn't traffic
                     packet_record(p)
                 if not key:
@@ -1204,7 +1273,10 @@ async def mc_main() -> None:
                 chan = channel_names.get(chan_idx) or str(chan_idx)
                 if not channel_allowed(chan):   # ALLOWED/HIDDEN_CHANNELS
                     return
-                sender_ts = int(p.get("timestamp") or time.time())
+                # the library's key is sender_timestamp (was read as "timestamp",
+                # which never exists, so every listener used its own clock and the
+                # same message got a different id per ingestor)
+                sender_ts = int(p.get("sender_timestamp") or p.get("timestamp") or time.time())
                 # fingerprint on the channel NAME: each radio numbers its channels
                 # differently (#visalia can be slot 1 here and 3 elsewhere), so an
                 # index would give the same message a different id per ingestor
@@ -1271,7 +1343,8 @@ async def mc_main() -> None:
                 # radio goes truly silent past the (wide) MeshCore window, the feed is
                 # wedged; restart the container for a clean reconnect. auto_reconnect
                 # handles transport blips, so this is the last-resort safety net.
-                if heard["peers"] or heard["chan_msg"] or heard["dm_msg"] or heard["self_adv"]:
+                if (heard["peers"] or heard["chan_msg"] or heard["dm_msg"] or heard["self_adv"]
+                        or heard["frames"]):
                     last_rx = now_t
                 if MC_RX_IDLE_S and now_t - last_rx > MC_RX_IDLE_S:
                     flush_and_exit(f"meshcore: no frames for {int(now_t - last_rx)}s"
@@ -1300,7 +1373,7 @@ async def mc_main() -> None:
                     f" dms={heard['dm_msg']} self_echo={heard['self_adv']}"
                     + (f" peer_nums={sorted(heard['peers'])}" if heard["peers"] else ""))
                 heard["peers"].clear()
-                heard["self_adv"] = heard["chan_msg"] = heard["dm_msg"] = 0
+                heard["self_adv"] = heard["chan_msg"] = heard["dm_msg"] = heard["frames"] = 0
                 tick += 1
                 await asyncio.sleep(60)
 

@@ -45,11 +45,15 @@ Whatever your radio decodes off the air, batched up and sent to the dashboard:
 
 - **Text messages** on the channels you allow, with signal strength and hop count
 - **Node info**: names, hardware model, and role as nodes announce themselves
-- **Positions** from nodes that share GPS
-- **Telemetry**: battery, voltage, channel utilization, and environment sensors
-  (temperature, humidity, pressure) when a node reports them
+- **Positions** from nodes that share GPS, with precision, satellites in view,
+  speed and heading when the node includes them
+- **Telemetry**: battery, voltage, channel utilization, uptime, and environment
+  sensors (temperature, humidity, pressure, plus light, air quality, wind, rain
+  and the rest) when a node reports them, along with power and air quality
+  metrics and your own radio's packet counters
 - **Receptions**: a record of every packet heard, which powers the coverage heat
-  map and the signal and hop statistics
+  map and the signal and hop statistics. Each one carries the packet id and the
+  last relay, so copies heard by several listeners match exactly
 - **Traceroutes**, captured in both directions with per-hop signal strength
 - **Neighbor info** when nodes broadcast their direct neighbors
 - On **MeshCore**, the full relay path each packet took, so the dashboard can
@@ -190,6 +194,8 @@ Only the first three are required.
 | `INGESTOR_NODE_ID` | auto | Pin this listener's own node id when the radio can't report it. Use the radio's id, for example `!cc384cc7`, or a plain number. Auto-detection handles this on its own in almost every case. |
 | `RADIO_DOWN_EXIT_MIN` | `5` | Radio watchdog. If the radio can't be reconnected for this many minutes, the ingestor exits so the container restarts fresh (see below). Set `0` to turn it off. |
 | `RX_IDLE_RESTART_MIN` | `10` | Feed watchdog. If no packets are heard for this many minutes even though the connection looks up, reconnect (and restart the container if that doesn't help). See below. Raise it or set `0` only for a mesh so quiet it can go this long between packets. |
+| `MC_RX_IDLE_MIN` | `30` | MeshCore feed watchdog. If the radio hears no frames at all for this many minutes, restart for a clean reconnect. Every frame counts, so only a truly deaf radio trips it. |
+| `MAX_QUEUE` | `50000` | How many events to hold in memory while the dashboard can't be reached. Raise it if your listener is very busy and outages run long. |
 | `RX_ONLY` | unset | A no-op. The ingestor only ever listens. It is read only so an older config that still sets this keeps working. |
 | `MESH_PROTOCOL` | unset | Older name for `PROTOCOL`. Still read if present. |
 
