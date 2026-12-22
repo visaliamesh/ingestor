@@ -30,6 +30,7 @@ import argparse
 import asyncio
 import collections
 import hashlib
+import hmac
 import math
 import os
 import queue
@@ -42,7 +43,7 @@ import requests
 from requests.adapters import HTTPAdapter
 from urllib3.util.retry import Retry
 
-__version__ = "1.7.2"     # bump on each release; logged at startup
+__version__ = "1.8.0"     # bump on each release; logged at startup
 
 FLUSH_SECONDS = 2         # upload cadence: smaller/more-frequent batches so the
                           # dashboard's live SSE stream trickles instead of chunking
@@ -983,6 +984,70 @@ def mc_msg_id(sender_identity: str, sender_ts: int, discriminator: str, text: st
     return int.from_bytes(digest[:7], "big") & ((1 << 53) - 1)
 
 
+# ---------------------------------------------------------------- MeshCore scopes
+# A MeshCore packet can be flooded with a region scope: its header carries a 16-bit
+# transport code, HMAC-SHA256(key, payload_type || payload)[:2], keyed by
+# SHA256("#" + region name)[:16] (firmware TransportKey::calcTransportCode and
+# RegionMap::getTransportKeysFor). The name never travels, so we name a scope by
+# trying the region names we know against each scoped packet. Scoped packets are
+# rare, so this is cheap. Default list: the California region tree from
+# github.com/matkam/meshcore-settings (data/regions.yaml); add more with SCOPES.
+CA_SCOPES = (
+    "us west california norcal delnorte humboldt trinity mendocino lakecounty siskiyou modoc shasta "
+    "lassen tehama plumas butte glenn colusa sierracounty sacramentofoothills sacramento yolo placer "
+    "yubasutter nevadacounty sierranevada goldcountry eldorado amador calaveras tuolumne mariposa tahoe "
+    "eastsierra bayarea sf northbay marin sonoma napa solano eastbay contracosta alameda peninsula "
+    "southbay centralcoast santacruz monterey sanbenito slo slonorth slocity esterobay slosouth "
+    "centralvalley sanjoaquin stanislaus merced madera fresno kingscounty tulare kern socal "
+    "santabarbara ventura losangeles orange sanbernardino riverside imperial sandiego smv conejo scv "
+    "sfv sgv antval highdesert ie coachella mojave").split()
+_SCOPE_KEYS: dict = {}
+
+
+def mc_scope_keys() -> dict:
+    """Region name -> 16-byte transport key, built once. Names are case-sensitive
+    on the radio ("tulare" and "Tulare" are different scopes); a leading # is the
+    same scope, so it is dropped here."""
+    if not _SCOPE_KEYS:
+        extra = [x.strip().lstrip("#") for x in os.environ.get("SCOPES", "").split(",")]
+        for name in CA_SCOPES + [x for x in extra if x]:
+            if name and not name.startswith("$") and len(name) <= 30:
+                _SCOPE_KEYS[name] = hashlib.sha256(("#" + name).encode("utf-8")).digest()[:16]
+    return _SCOPE_KEYS
+
+
+def mc_transport_code(key: bytes, payload_type: int, payload: bytes) -> bytes:
+    """The two wire bytes the firmware writes for this packet in this scope."""
+    code = hmac.new(key, bytes([payload_type]) + payload, hashlib.sha256).digest()[:2]
+    if code == b"\x00\x00":
+        return b"\x01\x00"
+    if code == b"\xff\xff":
+        return b"\xfe\xff"
+    return code
+
+
+def mc_scope_of(p: dict):
+    """(scope, tcode) for one received frame. Unscoped (plain FLOOD or DIRECT, or a
+    transport code of 0000, which the firmware treats as unscoped): (None, None or
+    "0000"). Scoped: tcode is the 4-hex-digit code; scope is the region name when
+    exactly one known name matches, else "?" (unknown name, or a 16-bit collision)."""
+    route = str(p.get("route_typename") or "")
+    if not route.startswith("TC_"):
+        return None, None
+    tc = p.get("transport_code")
+    if not isinstance(tc, str) or len(tc) < 4 or not re.fullmatch(r"[0-9a-fA-F]+", tc):
+        return "?", None                       # scoped, but this library build hides the code
+    tc = tc[:4].lower()
+    if tc == "0000":
+        return None, tc
+    ptype, payload = p.get("payload_type"), p.get("pkt_payload")
+    if not isinstance(ptype, int) or not 0 <= ptype <= 255 or not isinstance(payload, (bytes, bytearray)):
+        return "?", tc
+    want = bytes.fromhex(tc)
+    hits = [n for n, k in mc_scope_keys().items() if mc_transport_code(k, ptype, bytes(payload)) == want]
+    return (hits[0] if len(hits) == 1 else "?"), tc
+
+
 def run_meshcore() -> None:
     asyncio.run(mc_main())
 
@@ -1261,12 +1326,19 @@ async def mc_main() -> None:
                         raw = p.get("pkt_payload")
                         if isinstance(raw, (bytes, bytearray)) and raw:
                             chan = raw[:1].hex()
-                    put({"type": "mc_packet", "ts": int(time.time()),
-                         "pkt_hash": int(p.get("pkt_hash")), "ptype": ptype,
-                         "route": p.get("route_typename"), "path": path,
-                         "hash_size": p.get("path_hash_size"), "hops": p.get("path_len"),
-                         "snr": p.get("snr"), "rssi": p.get("rssi"),
-                         "chan_hash": chan if isinstance(chan, str) else None})
+                    rec = {"type": "mc_packet", "ts": int(time.time()),
+                           "pkt_hash": int(p.get("pkt_hash")), "ptype": ptype,
+                           "route": p.get("route_typename"), "path": path,
+                           "hash_size": p.get("path_hash_size"), "hops": p.get("path_len"),
+                           "snr": p.get("snr"), "rssi": p.get("rssi"),
+                           "chan_hash": chan if isinstance(chan, str) else None}
+                    # v1.8.0: the region scope a flood was sent with (see mc_scope_of)
+                    scope, tcode = mc_scope_of(p)
+                    if scope:
+                        rec["scope"] = scope
+                    if tcode:
+                        rec["tcode"] = tcode
+                    put(rec)
                 except Exception as exc:
                     dbg_once("mc_packet", f"meshcore packet record skipped: {exc}")
 

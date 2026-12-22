@@ -58,6 +58,9 @@ Whatever your radio decodes off the air, batched up and sent to the dashboard:
 - **Neighbor info** when nodes broadcast their direct neighbors
 - On **MeshCore**, the full relay path each packet took, so the dashboard can
   show the exact chain of repeaters that carried a message
+- On **MeshCore**, the region **scope** a packet was flooded with, if any. The
+  name never goes over the air, so the ingestor works it out by checking the
+  packet against the region names it knows (all of California's by default)
 
 It also reports its own radio's health (firmware, battery, uptime, channel load)
 so the dashboard can show which listeners are online.
@@ -195,6 +198,7 @@ Only the first three are required.
 | `RADIO_DOWN_EXIT_MIN` | `5` | Radio watchdog. If the radio can't be reconnected for this many minutes, the ingestor exits so the container restarts fresh (see below). Set `0` to turn it off. |
 | `RX_IDLE_RESTART_MIN` | `10` | Feed watchdog. If no packets are heard for this many minutes even though the connection looks up, reconnect (and restart the container if that doesn't help). See below. Raise it or set `0` only for a mesh so quiet it can go this long between packets. |
 | `MC_RX_IDLE_MIN` | `30` | MeshCore feed watchdog. If the radio hears no frames at all for this many minutes, restart for a clean reconnect. Every frame counts, so only a truly deaf radio trips it. |
+| `SCOPES` | blank | MeshCore only. Extra region names to recognize in scoped packets, comma-separated, for example `pnw,sea`. All of California's region names (from the [community region list](https://github.com/matkam/meshcore-settings/blob/main/data/regions.yaml)) are built in. Names are case-sensitive, as on the radio. |
 | `MAX_QUEUE` | `50000` | How many events to hold in memory while the dashboard can't be reached. Raise it if your listener is very busy and outages run long. |
 | `RX_ONLY` | unset | A no-op. The ingestor only ever listens. It is read only so an older config that still sets this keeps working. |
 | `MESH_PROTOCOL` | unset | Older name for `PROTOCOL`. Still read if present. |
@@ -310,6 +314,7 @@ didn't report them.
 | `telemetry` | any of `battery`, `voltage`, `ch_util`, `air_util`, `temp`, `humidity`, `pressure`. |
 | `traceroute` | `to`, `route`, `route_back`, `snr_towards`, `snr_back`. Both directions, with per-hop SNR in dB. |
 | `neighbors` | `neighbors`, a list of `{ num, snr }` for each directly-heard neighbor. |
+| `mc_packet` | MeshCore only, one per frame heard, with no content: `pkt_hash`, `ptype`, `route`, `path`, `hash_size`, `hops`, `snr`, `rssi`, `chan_hash`. Since 1.8.0, a scoped packet also has `tcode` (its 4-digit transport code) and `scope` (the region name, or `?` when no known name matches). |
 
 On MeshCore, `path` is the relay chain, one byte per hop, each byte being the
 first byte of a relay's public key. The dashboard resolves those back to known
