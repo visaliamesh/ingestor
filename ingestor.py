@@ -43,7 +43,7 @@ import requests
 from requests.adapters import HTTPAdapter
 from urllib3.util.retry import Retry
 
-__version__ = "1.8.0"     # bump on each release; logged at startup
+__version__ = "1.8.1"     # bump on each release; logged at startup
 
 FLUSH_SECONDS = 2         # upload cadence: smaller/more-frequent batches so the
                           # dashboard's live SSE stream trickles instead of chunking
@@ -1002,18 +1002,85 @@ CA_SCOPES = (
     "santabarbara ventura losangeles orange sanbernardino riverside imperial sandiego smv conejo scv "
     "sfv sgv antval highdesert ie coachella mojave").split()
 _SCOPE_KEYS: dict = {}
+_REGION_NAMES: list = []       # names from the community list, refreshed daily
+# The community list is published as JSON. Once a day the ingestor re-reads it so a
+# region added there gets named without a new image. Blank REGIONS_URL turns it off.
+REGIONS_URL = os.environ.get(
+    "REGIONS_URL", "https://matkam.github.io/meshcore-settings/data/regions.json").strip()
+
+
+def _build_scope_keys() -> dict:
+    keys: dict = {}
+    extra = [x.strip().lstrip("#") for x in os.environ.get("SCOPES", "").split(",")]
+    for name in CA_SCOPES + _REGION_NAMES + [x for x in extra if x]:
+        if name and not name.startswith("$") and len(name) <= 30 and name not in keys:
+            keys[name] = hashlib.sha256(("#" + name).encode("utf-8")).digest()[:16]
+    return keys
 
 
 def mc_scope_keys() -> dict:
-    """Region name -> 16-byte transport key, built once. Names are case-sensitive
-    on the radio ("tulare" and "Tulare" are different scopes); a leading # is the
-    same scope, so it is dropped here."""
+    """Region name -> 16-byte transport key. Names are case-sensitive on the radio
+    ("tulare" and "Tulare" are different scopes); a leading # is the same scope,
+    so it is dropped here. Built-in names are never dropped by a refresh: a name
+    removed from the community list may still be set on repeaters."""
+    global _SCOPE_KEYS
     if not _SCOPE_KEYS:
-        extra = [x.strip().lstrip("#") for x in os.environ.get("SCOPES", "").split(",")]
-        for name in CA_SCOPES + [x for x in extra if x]:
-            if name and not name.startswith("$") and len(name) <= 30:
-                _SCOPE_KEYS[name] = hashlib.sha256(("#" + name).encode("utf-8")).digest()[:16]
+        _SCOPE_KEYS = _build_scope_keys()
     return _SCOPE_KEYS
+
+
+def region_codes(doc) -> list:
+    """Every region code in a regions.json (format 2): root chain, nested places, tags."""
+    out: list = []
+
+    def walk(x):
+        if isinstance(x, dict):
+            c = x.get("code")
+            if isinstance(c, str) and re.fullmatch(r"[a-z0-9_-]{1,30}", c):
+                out.append(c)
+            for v in x.values():
+                if isinstance(v, (list, dict)):
+                    walk(v)
+        elif isinstance(x, list):
+            for v in x:
+                walk(v)
+    if isinstance(doc, dict):
+        for k in ("root", "places", "tags"):
+            walk(doc.get(k))
+    return list(dict.fromkeys(out))
+
+
+def region_refresh_loop() -> None:
+    """Fetch the community region list now and then once a day (conditional GET,
+    so an unchanged list costs one tiny request). Failures keep the current names
+    and try again in 6 hours. Runs on its own thread; never blocks ingest."""
+    global _SCOPE_KEYS, _REGION_NAMES
+    etag = modified = None
+    while True:
+        wait = 86400
+        try:
+            headers = {"User-Agent": f"meshcore-region-list/{__version__}"}
+            if etag:
+                headers["If-None-Match"] = etag
+            if modified:
+                headers["If-Modified-Since"] = modified
+            r = requests.get(REGIONS_URL, headers=headers, timeout=20)
+            if r.status_code != 304:
+                r.raise_for_status()
+                codes = region_codes(r.json())
+                if len(codes) < 10:
+                    raise ValueError(f"region list had only {len(codes)} names")
+                before = set(mc_scope_keys())
+                _REGION_NAMES = codes
+                _SCOPE_KEYS = _build_scope_keys()
+                etag, modified = r.headers.get("ETag"), r.headers.get("Last-Modified")
+                new = sorted(set(_SCOPE_KEYS) - before)
+                log(f"[info] region list: {len(_SCOPE_KEYS)} names"
+                    + (f", new: {', '.join(new[:20])}" if new else ""))
+        except Exception as e:
+            log(f"[warn] region list refresh failed ({str(e)[:120]}); keeping {len(mc_scope_keys())} names")
+            wait = 6 * 3600
+        time.sleep(wait)
 
 
 def mc_transport_code(key: bytes, payload_type: int, payload: bytes) -> bytes:
@@ -1652,6 +1719,8 @@ def main() -> None:
         f" | node {('pinned ' + str(self_num)) if self_num is not None else 'auto-detect'}"
         f"{' | DEBUG on' if DEBUG else ''}")
     if cfg.protocol == "meshcore":
+        if REGIONS_URL:
+            threading.Thread(target=region_refresh_loop, name="regions", daemon=True).start()
         run_meshcore()
     else:
         run_meshtastic()
