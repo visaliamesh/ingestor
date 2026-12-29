@@ -403,6 +403,10 @@ checks for a newer image once an hour and restarts the container when one lands.
     image: ghcr.io/visaliamesh/ingestor:latest
 ```
 
+`:latest` only changes when a release has already been tested. New versions go
+out first as `:beta` and run on a few ingestors before they're promoted, so
+stay on `:latest` unless you've agreed to help test.
+
 ## Building the image yourself
 
 The published image on GHCR covers both `amd64` and `arm64`, so it runs on a

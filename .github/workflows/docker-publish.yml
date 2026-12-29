@@ -1,6 +1,9 @@
-# Build the ingestor image and publish it to GitHub Container Registry (GHCR)
-# on every push to main (and on version tags). Listeners running the published
-# image + watchtower then auto-update to each new build.
+# Build the ingestor image and publish it to GitHub Container Registry (GHCR).
+#   push to beta -> :beta   test builds; only ingestors set to :beta get them
+#   push to main -> :latest the release everyone's watchtower follows
+#   tag v*       -> :v1.2.3
+# New work goes to beta first, runs on our own ingestors, and is merged into
+# main only once it works, so a bad build never auto-updates the community.
 #
 # One-time setup after creating the repo:
 #   - No secrets needed: GITHUB_TOKEN is provided automatically.
@@ -12,7 +15,7 @@ name: Publish ingestor image
 
 on:
   push:
-    branches: [main]
+    branches: [main, beta]
     tags: ["v*"]
   workflow_dispatch:
 
@@ -47,6 +50,7 @@ jobs:
           images: ghcr.io/${{ github.repository_owner }}/ingestor
           tags: |
             type=raw,value=latest,enable={{is_default_branch}}
+            type=raw,value=beta,enable=${{ github.ref == 'refs/heads/beta' }}
             type=ref,event=tag
             type=sha,format=short
 
