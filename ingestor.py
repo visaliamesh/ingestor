@@ -43,7 +43,7 @@ import requests
 from requests.adapters import HTTPAdapter
 from urllib3.util.retry import Retry
 
-__version__ = "1.9.0"     # bump on each release; logged at startup
+__version__ = "1.9.1"     # bump on each release; logged at startup
 
 FLUSH_SECONDS = 2         # upload cadence: smaller/more-frequent batches so the
                           # dashboard's live SSE stream trickles instead of chunking
@@ -1167,6 +1167,7 @@ async def mc_main() -> None:
     heard = {"self_adv": 0, "chan_msg": 0, "dm_msg": 0, "peers": set(), "frames": 0}
     heard_direct: dict[int, float] = {}    # repeater num -> last time heard with no hops
     survey_asked: dict[int, float] = {}    # repeater num -> last region survey request
+    survey_state = {"refused": 0, "answers": 0, "pause_until": 0.0}
 
     def upsert_contact(key: str, c: dict) -> None:
         num = mc_num(key)
@@ -1207,6 +1208,8 @@ async def mc_main() -> None:
     async def region_survey_step(mc) -> None:
         """Ask the one repeater most overdue for a region check (see REGION_SURVEY)."""
         now_t = time.time()
+        if now_t < survey_state["pause_until"]:
+            return
         due = []
         for c in contacts_by_prefix.values():
             num = c.get("num")
@@ -1227,21 +1230,54 @@ async def mc_main() -> None:
         _, num, c = min(due, key=lambda x: x[0])
         survey_asked[num] = now_t
         name = c.get("adv_name") or f"!{str(c.get('public_key', ''))[:8]}"
+        from meshcore import EventType
+        lock = getattr(mc.commands, "_mesh_request_lock", None) or asyncio.Lock()
         reply = None
-        try:
-            reply = await asyncio.wait_for(
-                mc.commands.req_regions_sync(c, min_timeout=8), timeout=45)
-        except Exception as exc:
-            dbg(f"region survey request to {name} failed: {exc}")
+        async with lock:
+            try:
+                res = await asyncio.wait_for(mc.commands.req_regions_async(c), timeout=20)
+            except Exception as exc:
+                res, err = None, f"{type(exc).__name__}: {exc}"
+            else:
+                err = None if (res is not None and res.type != EventType.ERROR) else str(getattr(res, "payload", res))
+            if err is not None:
+                # our own radio (or a proxy in front of it) refused to send it: that
+                # says nothing about the repeater, so nothing is reported for it
+                survey_state["refused"] += 1
+                survey_asked.pop(num, None)    # not the repeater's fault: ask it again later
+                if survey_state["refused"] in (1, 3):
+                    log(f"[warn] region survey: the radio refused the request to {name} ({err[:160]})")
+                if survey_state["refused"] >= 3 and not survey_state["answers"]:
+                    survey_state["pause_until"] = now_t + 6 * 3600
+                    log("[warn] region survey paused for 6 h: this radio link won't send region requests."
+                        " A direct USB, BLE or TCP link to the radio may be needed.")
+                return
+            survey_state["refused"] = 0
+            pl = res.payload if isinstance(res.payload, dict) else {}
+            wait = max(8.0, min(40.0, float(pl.get("suggested_timeout") or 4000) / 800.0))
+            tag = pl.get("expected_ack")
+            tag = tag.hex() if isinstance(tag, (bytes, bytearray)) else str(tag or "")
+            try:
+                rev = await mc.dispatcher.wait_for_event(
+                    EventType.BINARY_RESPONSE, attribute_filters={"tag": tag}, timeout=wait)
+            except Exception as exc:
+                rev = None
+                dbg(f"region survey wait for {name} failed: {exc}")
+            if rev is not None:
+                try:
+                    reply = bytes.fromhex(rev.payload["data"])[4:].decode("utf-8", "ignore").strip("\x00")
+                except Exception as exc:
+                    dbg(f"region survey reply from {name} unreadable: {exc}")
         got = parse_region_reply(reply)
         ev = {"type": "mc_regions", "num": num, "ts": int(time.time()), "ok": got is not None}
         if got is not None:
+            survey_state["answers"] += 1
             ev.update(got)
             log(f"[info] region survey: {name} carries "
                 + (", ".join((["*"] if got["unscoped"] else []) + got["regions"]) or "nothing")
                 + (f" (+{got['private']} private)" if got["private"] else ""))
         else:
-            dbg(f"region survey: no answer from {name}")
+            log(f"[info] region survey: no answer from {name} (older firmware, or out of reach)")
         put(ev)
 
     air_prev: dict = {}   # last (time, tx_air_secs, rx_air_secs) for airtime %
