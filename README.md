@@ -200,6 +200,9 @@ Only the first three are required.
 | `MC_RX_IDLE_MIN` | `30` | MeshCore feed watchdog. If the radio hears no frames at all for this many minutes, restart for a clean reconnect. Every frame counts, so only a truly deaf radio trips it. |
 | `SCOPES` | blank | MeshCore only. Extra region names to recognize in scoped packets, comma-separated, for example `pnw,sea`. All of California's region names (from the [community region list](https://github.com/matkam/meshcore-settings/blob/main/data/regions.yaml)) are built in. Names are case-sensitive, as on the radio. |
 | `REGIONS_URL` | community list | MeshCore only. Since 1.8.1 the ingestor re-reads the [community region list](https://matkam.github.io/meshcore-settings/data/regions.json) at startup and once a day, so a newly added region gets named without a new image. Built-in names are never dropped, and a failed check keeps the current names. Set it blank to turn the check off. |
+| `REGION_SURVEY` | off | MeshCore only, since 1.9.0. Set to `on` and the ingestor asks each nearby repeater once a day which regions it carries (the same answer the MeshCore app's Discover Regions shows), so the dashboard can show which repeaters are set up for regions. It sends one small packet per repeater per day, only to repeaters your radio has a direct route to or hears directly. Off by default because it transmits. |
+| `REGION_SURVEY_HOURS` | `24` | How often each repeater is asked (6 hours minimum). |
+| `REGION_SURVEY_MAX_HOPS` | `4` | Only ask repeaters your radio has a route to within this many hops. |
 | `MAX_QUEUE` | `50000` | How many events to hold in memory while the dashboard can't be reached. Raise it if your listener is very busy and outages run long. |
 | `RX_ONLY` | unset | A no-op. The ingestor only ever listens. It is read only so an older config that still sets this keeps working. |
 | `MESH_PROTOCOL` | unset | Older name for `PROTOCOL`. Still read if present. |

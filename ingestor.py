@@ -43,7 +43,7 @@ import requests
 from requests.adapters import HTTPAdapter
 from urllib3.util.retry import Retry
 
-__version__ = "1.8.1"     # bump on each release; logged at startup
+__version__ = "1.9.0"     # bump on each release; logged at startup
 
 FLUSH_SECONDS = 2         # upload cadence: smaller/more-frequent batches so the
                           # dashboard's live SSE stream trickles instead of chunking
@@ -1050,6 +1050,38 @@ def region_codes(doc) -> list:
     return list(dict.fromkeys(out))
 
 
+# Region survey (1.9.0, opt-in): once a day, ask each nearby repeater which regions
+# it carries. Repeaters answer this anonymous request (no login) with their region
+# list, the same answer the MeshCore app's Discover Regions shows (official firmware:
+# ANON_REQ_TYPE_REGIONS, direct route only, rate-limited by the repeater itself).
+# It transmits one small packet per repeater per day, so it's OFF unless
+# REGION_SURVEY is set. Only repeaters this radio has a short direct path to, or
+# heard directly, are asked.
+REGION_SURVEY = os.environ.get("REGION_SURVEY", "").strip().lower() in ("1", "on", "true", "yes")
+REGION_SURVEY_S = max(6, int(os.environ.get("REGION_SURVEY_HOURS", "24") or "24")) * 3600
+REGION_SURVEY_HOPS = max(0, min(8, int(os.environ.get("REGION_SURVEY_MAX_HOPS", "4") or "4")))
+_REGION_ITEM = re.compile(r"[A-Za-z0-9_.-]{1,30}")
+
+
+def parse_region_reply(text) -> dict | None:
+    """A repeater's region reply: comma-separated names, '*' first when it passes
+    unscoped traffic. Private ($) names are counted, never sent on."""
+    if not isinstance(text, str):
+        return None
+    names, private, unscoped = [], 0, False
+    for part in text.split(","):
+        part = part.strip().lstrip("#")
+        if not part:
+            continue
+        if part == "*":
+            unscoped = True
+        elif part.startswith("$"):
+            private += 1
+        elif _REGION_ITEM.fullmatch(part) and part not in names:
+            names.append(part)
+    return {"regions": names[:32], "unscoped": unscoped, "private": private}
+
+
 def region_refresh_loop() -> None:
     """Fetch the community region list now and then once a day (conditional GET,
     so an unchanged list costs one tiny request). Failures keep the current names
@@ -1133,6 +1165,8 @@ async def mc_main() -> None:
     # per-window activity, reset every heartbeat, so a quiet radio is obvious at
     # a glance instead of hiding behind a stream of self-echo adverts
     heard = {"self_adv": 0, "chan_msg": 0, "dm_msg": 0, "peers": set(), "frames": 0}
+    heard_direct: dict[int, float] = {}    # repeater num -> last time heard with no hops
+    survey_asked: dict[int, float] = {}    # repeater num -> last region survey request
 
     def upsert_contact(key: str, c: dict) -> None:
         num = mc_num(key)
@@ -1150,7 +1184,7 @@ async def mc_main() -> None:
             put({"type": "position", "num": num, "ts": ts, "lat": lat, "lon": lon})
         if name:
             contacts_by_name[name.strip().lower()] = {**c, "num": num}
-        contacts_by_prefix[key[:12].lower()] = {**c, "num": num}
+        contacts_by_prefix[key[:12].lower()] = {**c, "num": num, "public_key": c.get("public_key") or key}
 
     async def seed_contacts(mc, tag: str) -> int:
         """Pull the radio's whole contact roster and upsert every contact as a
@@ -1169,6 +1203,46 @@ async def mc_main() -> None:
         except Exception as exc:
             dbg(f"meshcore contact seed failed: {exc}")
             return 0
+
+    async def region_survey_step(mc) -> None:
+        """Ask the one repeater most overdue for a region check (see REGION_SURVEY)."""
+        now_t = time.time()
+        due = []
+        for c in contacts_by_prefix.values():
+            num = c.get("num")
+            if c.get("type") not in (2, 3) or num is None or num == self_num:
+                continue
+            if now_t - float(c.get("last_advert") or 0) > 3 * 86400:
+                continue                      # not heard from in days: skip
+            plen = c.get("out_path_len")
+            plen = plen if isinstance(plen, int) else -1
+            direct = now_t - heard_direct.get(num, 0) < 86400
+            if not (0 <= plen <= REGION_SURVEY_HOPS or direct):
+                continue                      # no route a direct request can take
+            last = survey_asked.get(num, 0)
+            if now_t - last >= REGION_SURVEY_S:
+                due.append((last, num, c))
+        if not due:
+            return
+        _, num, c = min(due, key=lambda x: x[0])
+        survey_asked[num] = now_t
+        name = c.get("adv_name") or f"!{str(c.get('public_key', ''))[:8]}"
+        reply = None
+        try:
+            reply = await asyncio.wait_for(
+                mc.commands.req_regions_sync(c, min_timeout=8), timeout=45)
+        except Exception as exc:
+            dbg(f"region survey request to {name} failed: {exc}")
+        got = parse_region_reply(reply)
+        ev = {"type": "mc_regions", "num": num, "ts": int(time.time()), "ok": got is not None}
+        if got is not None:
+            ev.update(got)
+            log(f"[info] region survey: {name} carries "
+                + (", ".join((["*"] if got["unscoped"] else []) + got["regions"]) or "nothing")
+                + (f" (+{got['private']} private)" if got["private"] else ""))
+        else:
+            dbg(f"region survey: no answer from {name}")
+        put(ev)
 
     air_prev: dict = {}   # last (time, tx_air_secs, rx_air_secs) for airtime %
 
@@ -1437,6 +1511,8 @@ async def mc_main() -> None:
                     heard["self_adv"] += 1
                     return   # our own advert, echoed back by a neighbor: not a reception
                 heard["peers"].add(num)
+                if hops == 0:
+                    heard_direct[num] = time.time()
                 # An advert carries the node's NAME, ROLE and POSITION in its appdata
                 # (the parser exposes adv_name, adv_type=flags&0x0F, adv_lat/lon). Use
                 # them so a node we hear DIRECTLY is named/typed/placed immediately,
@@ -1576,6 +1652,16 @@ async def mc_main() -> None:
                                  "ts": int(time.time()), "voltage": round(mv / 1000, 2)})
                     except Exception as exc:
                         dbg(f"battery poll failed: {exc}")
+                # region survey (opt-in): at most one repeater every 2 minutes,
+                # starting 10 minutes in so the contact roster has settled
+                if REGION_SURVEY and tick >= 10 and tick % 2 == 0:
+                    if not hasattr(mc.commands, "req_regions_sync"):
+                        dbg_once("region_survey", "region survey needs a newer meshcore library")
+                    else:
+                        try:
+                            await region_survey_step(mc)
+                        except Exception as exc:
+                            dbg(f"region survey step failed: {exc}")
                 # re-seed the contact roster every ~15 min so repeaters the radio
                 # learns while we're running get their name/role, not just a bare !hex
                 if tick > 0 and tick % 15 == 0:
@@ -1721,6 +1807,9 @@ def main() -> None:
     if cfg.protocol == "meshcore":
         if REGIONS_URL:
             threading.Thread(target=region_refresh_loop, name="regions", daemon=True).start()
+        if REGION_SURVEY:
+            log(f"[info] region survey on: nearby repeaters asked for their regions every"
+                f" {REGION_SURVEY_S // 3600} h (up to {REGION_SURVEY_HOPS} hops)")
         run_meshcore()
     else:
         run_meshtastic()
